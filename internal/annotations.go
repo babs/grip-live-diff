@@ -211,7 +211,10 @@ var revisionFile = regexp.MustCompile(`^[0-9a-f]{12}\.md$`)
 // the directory goes when empty. Returns the map for the sidecar. Runs under the sidecar
 // lock. A hash with no copy and not the current content stays without one: the server
 // has no other version in hand.
-func syncRevisions(revDir string, entries []annotation, source []byte, hash string) (map[string]string, error) {
+func syncRevisions(fs *guardedFS, revDir, revURL string, entries []annotation, source []byte, hash string) (map[string]string, error) {
+	if _, restricted := fs.check(revURL); restricted {
+		return nil, nil
+	}
 	wanted := make(map[string]string, len(entries))
 	for _, a := range entries {
 		if name := revisionName(a.FileHash); name != "" {
@@ -220,10 +223,15 @@ func syncRevisions(revDir string, entries []annotation, source []byte, hash stri
 	}
 	kept := map[string]string{}
 	rel := filepath.Base(revDir)
+	skippedRestricted := false
 
 	if names, err := os.ReadDir(revDir); err == nil {
 		for _, e := range names {
 			if !revisionFile.MatchString(e.Name()) {
+				continue
+			}
+			if _, restricted := fs.check(path.Join(revURL, e.Name())); restricted {
+				skippedRestricted = true
 				continue
 			}
 			if h, ok := wanted[e.Name()]; ok {
@@ -239,20 +247,25 @@ func syncRevisions(revDir string, entries []annotation, source []byte, hash stri
 	}
 
 	if name := revisionName(hash); name != "" && wanted[name] == hash && kept[hash] == "" {
-		if err := os.MkdirAll(revDir, 0o755); err != nil {
-			return nil, err
+		if _, restricted := fs.check(path.Join(revURL, name)); !restricted {
+			if err := os.MkdirAll(revDir, 0o755); err != nil {
+				return nil, err
+			}
+			if err := os.WriteFile(filepath.Join(revDir, name), source, 0o644); err != nil { //nolint:gosec // a copy of a served file
+				return nil, err
+			}
+			kept[hash] = rel + "/" + name
 		}
-		if err := os.WriteFile(filepath.Join(revDir, name), source, 0o644); err != nil { //nolint:gosec // a copy of a served file
-			return nil, err
-		}
-		kept[hash] = rel + "/" + name
 	}
 
-	if len(kept) == 0 {
+	if len(kept) == 0 && !skippedRestricted {
 		// Only ever ours to remove when it holds nothing else: Remove refuses a non-empty dir.
 		if err := os.Remove(revDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Println("revisions:", err)
 		}
+		return nil, nil
+	}
+	if len(kept) == 0 {
 		return nil, nil
 	}
 	return kept, nil
@@ -436,7 +449,7 @@ func restamp(entries []annotation, owner func(int) int) {
 // disk under an exclusive lock, and sets trigger unless empty; nil incoming keeps the stored
 // list. The write is in place, not temp + rename: a rename would swap the inode under an
 // agent waiting on the lock.
-func writeSidecar(dir http.Dir, target string, source []byte, incoming *[]annotation, trigger string, rt writeRoute) (sidecar, error) {
+func writeSidecar(dir http.Dir, fs *guardedFS, target string, source []byte, incoming *[]annotation, trigger string, rt writeRoute) (sidecar, error) {
 	p := sidecarPath(dir, target)
 	f, err := lockSidecar(p, os.O_RDWR|os.O_CREATE, true)
 	if err != nil {
@@ -458,7 +471,7 @@ func writeSidecar(dir http.Dir, target string, source []byte, incoming *[]annota
 	if rt.routed() {
 		restamp(stored.Annotations, rt.owner)
 	}
-	stored.Revisions, err = syncRevisions(revisionsDir(dir, target), stored.Annotations, source, fileHash(source))
+	stored.Revisions, err = syncRevisions(fs, revisionsDir(dir, target), revisionsOf(sidecarOf(target)), stored.Annotations, source, fileHash(source))
 	if err != nil {
 		return sidecar{}, err
 	}
@@ -469,7 +482,7 @@ func writeSidecar(dir http.Dir, target string, source []byte, incoming *[]annota
 		if err := os.Remove(p); err != nil {
 			return sidecar{}, err
 		}
-		dropStaleReady(dir, target, true)
+		dropStaleReady(dir, fs, target, true)
 		return stored, nil
 	}
 
@@ -487,15 +500,18 @@ func writeSidecar(dir http.Dir, target string, source []byte, incoming *[]annota
 	if err := f.Sync(); err != nil {
 		return sidecar{}, err
 	}
-	dropStaleReady(dir, target, stored.Trigger == triggerAuto || switched)
+	dropStaleReady(dir, fs, target, stored.Trigger == triggerAuto || switched)
 	return stored, nil
 }
 
 // dropStaleReady runs once the sidecar is saved, so a failed save keeps the batch. A ready file
 // in auto is stale: the agent acts on the save anyway, and kept, it would fire as a batch nobody
 // sent on the next switch to manual. Best effort: the save stands, the next one retries.
-func dropStaleReady(dir http.Dir, target string, stale bool) {
+func dropStaleReady(dir http.Dir, fs *guardedFS, target string, stale bool) {
 	if !stale {
+		return
+	}
+	if _, restricted := fs.check(readyOf(sidecarOf(target))); restricted {
 		return
 	}
 	if err := removeReady(readyPath(dir, target)); err != nil {
@@ -631,7 +647,7 @@ func foldMarkdown(s string) (string, []int) {
 
 // handleAnnotations serves the sidecar of a markdown file: GET returns it (empty when
 // absent) with the current file hash and the ready state, PUT replaces its list and mode.
-func (s *Server) handleAnnotations(w http.ResponseWriter, r *http.Request, dir http.Dir, regex *regexp.Regexp) {
+func (s *Server) handleAnnotations(w http.ResponseWriter, r *http.Request, dir http.Dir, fs *guardedFS, regex *regexp.Regexp) {
 	if !sameOrigin(r) {
 		http.Error(w, "cross-origin request refused", http.StatusForbidden)
 		return
@@ -641,7 +657,11 @@ func (s *Server) handleAnnotations(w http.ResponseWriter, r *http.Request, dir h
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	content, err := readToString(dir, target)
+	if fs.logIfRestricted(target) || fs.logIfRestricted(sidecarOf(target)) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	content, err := readToString(fs, target)
 	if err != nil {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
@@ -671,7 +691,7 @@ func (s *Server) handleAnnotations(w http.ResponseWriter, r *http.Request, dir h
 			trigger = *body.Trigger
 		}
 		rt, info = s.route(dir, target, body.Via)
-		sc, err = writeSidecar(dir, target, content, body.Annotations, trigger, rt)
+		sc, err = writeSidecar(dir, fs, target, content, body.Annotations, trigger, rt)
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -684,7 +704,11 @@ func (s *Server) handleAnnotations(w http.ResponseWriter, r *http.Request, dir h
 
 	setNoCacheHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
-	resp := annotationsResponse{sidecar: sc, routingInfo: info, Hash: fileHash(content), Ready: readReady(readyPath(dir, target))}
+	ready := readyState{State: readyNone}
+	if _, restricted := fs.check(readyOf(sidecarOf(target))); !restricted {
+		ready = readReady(readyPath(dir, target))
+	}
+	resp := annotationsResponse{sidecar: sc, routingInfo: info, Hash: fileHash(content), Ready: ready}
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		log.Println(err)
 	}

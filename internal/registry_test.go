@@ -414,7 +414,7 @@ func TestServeRegistersTheInstance(t *testing.T) {
 
 // 013-AC2
 func TestServeOnATakenPort(t *testing.T) {
-	docs := t.TempDir()
+	docs := filepath.Join(t.TempDir(), "docs")
 	writeFile(t, docs, "doc.md", "# doc\n")
 	reg := filepath.Join(t.TempDir(), "instances")
 	first := serveInstance(t, docs, reg, false, nil)

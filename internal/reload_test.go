@@ -917,6 +917,8 @@ func TestUnwatchableDirectoryIsLogged(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o755) }) //nolint:errcheck,gosec
 	r := watchedReloader(t, dir)
+	// Bypass restricted-path filtering so /locked (0000) reaches fsnotify.
+	r.fs.allowRestricted = true
 	srv := serve(t, r)
 
 	conn := openPage(t, r, srv, "/doc.md", "/locked/a.png")

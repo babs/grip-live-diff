@@ -57,19 +57,20 @@ type snapshot struct {
 }
 
 type Server struct {
-	parser       *Parser
-	boundingBox  bool
-	host         string
-	port         int
-	browser      bool
-	enableReload bool
-	reload       *reloader
-	settingsPath string // "" when settings are not persisted
-	registryDir  string // "" when routing is off
-	reg          *registry
-	regEvery     time.Duration
-	out          io.Writer
-	signals      chan os.Signal // tests only; nil listens to SIGINT and SIGTERM
+	parser          *Parser
+	boundingBox     bool
+	host            string
+	port            int
+	browser         bool
+	enableReload    bool
+	restrictedFiles bool
+	reload          *reloader
+	settingsPath    string // "" when settings are not persisted
+	registryDir     string // "" when routing is off
+	reg             *registry
+	regEvery        time.Duration
+	out             io.Writer
+	signals         chan os.Signal // tests only; nil listens to SIGINT and SIGTERM
 
 	mu        sync.Mutex
 	snapshots map[string]*snapshot
@@ -132,6 +133,11 @@ func NewServer(host string, port int, boundingBox bool, browser bool, enableRelo
 // UseRegistry turns routing on, with the instance registry in dir; "" leaves it off.
 func (s *Server) UseRegistry(dir string) {
 	s.registryDir = dir
+}
+
+// AllowRestrictedFiles lifts the default permission (0?00) and name (dotfiles, CVS) locks.
+func (s *Server) AllowRestrictedFiles(allow bool) {
+	s.restrictedFiles = allow
 }
 
 // record updates the references of path and returns them. prev only moves when the
@@ -204,6 +210,11 @@ func (s *Server) Serve(file string) error {
 	if err != nil {
 		return err
 	}
+	if !s.restrictedFiles {
+		if err := checkStartupTarget(file, filename == ""); err != nil {
+			return err
+		}
+	}
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.port))
 	if err != nil {
 		return err
@@ -221,21 +232,28 @@ func (s *Server) Serve(file string) error {
 	}
 
 	dir := http.Dir(directory)
-	handler := s.newHandler(dir)
+	fs := newGuardedFS(dir, s.restrictedFiles)
+	handler := s.newHandlerWithFS(dir, fs)
 
 	addr := fmt.Sprintf("http://%s:%d/", s.host, s.port)
 	if filename == "" {
-		// If README.md exists then open README.md at beginning
+		// If README.md exists and is not restricted, open README.md at start.
 		readme := "README.md"
-		f, err := dir.Open(readme)
+		f, err := fs.Open(readme)
 		if err == nil {
 			//nolint:errcheck
 			defer f.Close()
-		}
-		if err == nil {
 			addr, _ = url.JoinPath(addr, readme)
 		}
 	} else {
+		// When a directory's auto-selected README.md is restricted, fall back to the listing.
+		if strings.HasSuffix(filename, "/README.md") {
+			if f, oerr := fs.Open(filename); oerr == nil {
+				_ = f.Close()
+			} else {
+				filename = strings.TrimSuffix(filename, "README.md")
+			}
+		}
 		addr, _ = url.JoinPath(addr, filename)
 	}
 
@@ -316,10 +334,16 @@ func (s *Server) peers() peers {
 }
 
 func (s *Server) newHandler(dir http.Dir) http.Handler {
+	return s.newHandlerWithFS(dir, newGuardedFS(dir, s.restrictedFiles))
+}
+
+func (s *Server) newHandlerWithFS(dir http.Dir, fs *guardedFS) http.Handler {
 	// Probed once: it decides whether the toggle offers the "last commit" reference at all.
 	hasGit := isGitWorkTree(dir)
 
-	fileServer := http.FileServer(dir)
+	s.reload.setFS(fs)
+
+	fileServer := http.FileServer(fs)
 	mux := http.NewServeMux()
 	mux.Handle(staticPrefix, http.FileServer(http.FS(defaults.StaticFiles)))
 	// The stdlib directory listing has no <link rel="icon">, so browsers fall back to /favicon.ico.
@@ -332,22 +356,23 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
 
 	regex := markdownPath
 	mux.HandleFunc("/__baseline", func(w http.ResponseWriter, r *http.Request) {
-		s.handleResetBaseline(w, r, dir, regex)
+		s.handleResetBaseline(w, r, fs, regex)
 	})
 	mux.HandleFunc("/__settings", s.handleSettings)
 	mux.HandleFunc("/__annotations", func(w http.ResponseWriter, r *http.Request) {
-		s.handleAnnotations(w, r, dir, regex)
+		s.handleAnnotations(w, r, dir, fs, regex)
 	})
 	mux.HandleFunc("/__annotations/ready", func(w http.ResponseWriter, r *http.Request) {
-		s.handleReady(w, r, dir, regex)
+		s.handleReady(w, r, dir, fs, regex)
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fs.logIfRestricted(r.URL.Path)
 		if regex.MatchString(r.URL.Path) {
-			isFile, err := isRegularFile(dir, r.URL.Path)
+			isFile, err := isRegularFile(fs, r.URL.Path)
 			if err == nil && isFile {
 				setNoCacheHeaders(w)
 
-				bytes, err := readToString(dir, r.URL.Path)
+				bytes, err := readToString(fs, r.URL.Path)
 				if err != nil {
 					log.Fatal(err)
 					return
@@ -358,7 +383,7 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
 					return
 				}
 
-				page, err := s.buildPage(r, dir, hasGit, bytes, htmlContent)
+				page, err := s.buildPage(r, dir, fs, hasGit, bytes, htmlContent)
 				if err != nil {
 					log.Println(err)
 				}
@@ -372,7 +397,7 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
 			}
 		}
 
-		isDirectory, err := isDirectory(dir, r.URL.Path)
+		isDirectory, err := isDirectory(fs, r.URL.Path)
 		if err == nil && isDirectory {
 			setNoCacheHeaders(w)
 			stripCacheValidators(r)
@@ -384,7 +409,7 @@ func (s *Server) newHandler(dir http.Dir) http.Handler {
 	return mux
 }
 
-func readToString(dir http.Dir, filename string) ([]byte, error) {
+func readToString(dir http.FileSystem, filename string) ([]byte, error) {
 	f, err := dir.Open(filename)
 	if err != nil {
 		return nil, err
@@ -438,7 +463,11 @@ type revisionRef struct {
 // listRevisions returns the kept copies of target's annotated versions, oldest first.
 // The time is the copy's, that is the first annotation on that version; no sidecar read,
 // which could wait on an agent holding its lock.
-func listRevisions(dir http.Dir, target string) []revisionRef {
+func listRevisions(fs *guardedFS, dir http.Dir, target string) []revisionRef {
+	revURL := revisionsOf(sidecarOf(target))
+	if _, restricted := fs.check(revURL); restricted {
+		return nil
+	}
 	entries, err := os.ReadDir(revisionsDir(dir, target))
 	if err != nil {
 		return nil
@@ -451,6 +480,9 @@ func listRevisions(dir http.Dir, target string) []revisionRef {
 	for _, e := range entries {
 		info, err := e.Info()
 		if !revisionFile.MatchString(e.Name()) || err != nil {
+			continue
+		}
+		if _, restricted := fs.check(path.Join(revURL, e.Name())); restricted {
 			continue
 		}
 		found = append(found, stamped{revisionRef{Hash: strings.TrimSuffix(e.Name(), ".md"), Label: info.ModTime().Local().Format("15:04")}, info.ModTime()})
@@ -533,7 +565,7 @@ func (h *htmlStruct) diffControls() {
 
 // buildPage records the served content as a reference and, in diff mode, annotates the
 // rendered HTML with the changes against the requested reference.
-func (s *Server) buildPage(r *http.Request, dir http.Dir, hasGit bool, content, htmlContent []byte) (htmlStruct, error) {
+func (s *Server) buildPage(r *http.Request, dir http.Dir, fs *guardedFS, hasGit bool, content, htmlContent []byte) (htmlStruct, error) {
 	baseline, prev := s.record(r.URL.Path, content)
 
 	page := htmlStruct{
@@ -552,11 +584,13 @@ func (s *Server) buildPage(r *http.Request, dir http.Dir, hasGit bool, content, 
 		page.ReloadScript = reloadScript
 	}
 	// A stat, not a read: rendering must never wait on an agent holding the sidecar lock.
-	if info, err := os.Stat(sidecarPath(dir, r.URL.Path)); err == nil {
-		page.HasAnnotations = info.Size() > 0
+	if _, restricted := fs.check(sidecarOf(r.URL.Path)); !restricted {
+		if info, err := os.Stat(sidecarPath(dir, r.URL.Path)); err == nil {
+			page.HasAnnotations = info.Size() > 0
+		}
 	}
 
-	page.Revisions = listRevisions(dir, r.URL.Path)
+	page.Revisions = listRevisions(fs, dir, r.URL.Path)
 
 	var reference []byte
 	switch mode := r.URL.Query().Get("diff"); {
@@ -564,8 +598,11 @@ func (s *Server) buildPage(r *http.Request, dir http.Dir, hasGit bool, content, 
 		// Reaped since the link was made (or remembered by the browser): since open, like
 		// HEAD without git.
 		page.DiffMode, reference = diffModeOpen, baseline
-		if kept, err := os.ReadFile(filepath.Join(revisionsDir(dir, r.URL.Path), mode+".md")); err == nil { //nolint:gosec // name is twelve hex characters under our directory
-			page.DiffMode, reference = mode, kept
+		revFileURL := path.Join(revisionsOf(sidecarOf(r.URL.Path)), mode+".md")
+		if !fs.logIfRestricted(revFileURL) {
+			if kept, err := os.ReadFile(filepath.Join(revisionsDir(dir, r.URL.Path), mode+".md")); err == nil { //nolint:gosec // name is twelve hex characters under our directory
+				page.DiffMode, reference = mode, kept
+			}
 		}
 	case mode == diffModeOpen:
 		page.DiffMode, reference = diffModeOpen, baseline
@@ -607,7 +644,7 @@ func (s *Server) buildPage(r *http.Request, dir http.Dir, hasGit bool, content, 
 }
 
 // handleResetBaseline promotes the content currently on disk to the new comparison point.
-func (s *Server) handleResetBaseline(w http.ResponseWriter, r *http.Request, dir http.Dir, regex *regexp.Regexp) {
+func (s *Server) handleResetBaseline(w http.ResponseWriter, r *http.Request, fs *guardedFS, regex *regexp.Regexp) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -624,7 +661,12 @@ func (s *Server) handleResetBaseline(w http.ResponseWriter, r *http.Request, dir
 		return
 	}
 
-	content, err := readToString(dir, target)
+	if fs.logIfRestricted(target) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+
+	content, err := readToString(fs, target)
 	if err != nil {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
@@ -671,7 +713,7 @@ func stripCacheValidators(r *http.Request) {
 	r.Header.Del("If-None-Match")
 }
 
-func isDirectory(dir http.Dir, name string) (bool, error) {
+func isDirectory(dir http.FileSystem, name string) (bool, error) {
 	file, err := dir.Open(name)
 	if err != nil {
 		return false, err
@@ -687,7 +729,7 @@ func isDirectory(dir http.Dir, name string) (bool, error) {
 	return info.IsDir(), nil
 }
 
-func isRegularFile(dir http.Dir, name string) (bool, error) {
+func isRegularFile(dir http.FileSystem, name string) (bool, error) {
 	file, err := dir.Open(name)
 	if err != nil {
 		return false, err
