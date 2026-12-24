@@ -64,7 +64,11 @@ func TestSignalRemovesTheFile(t *testing.T) {
 		t.Run(sig.String(), func(t *testing.T) {
 			t.Parallel()
 
-			reg, docs := t.TempDir(), t.TempDir()
+			reg := t.TempDir()
+			docs := filepath.Join(t.TempDir(), "docs")
+			if err := os.MkdirAll(docs, 0o755); err != nil {
+				t.Fatal(err)
+			}
 			cmd := exec.Command(os.Args[0], "-test.run=^TestServeHelper$") //nolint:gosec // the test binary itself
 			cmd.Env = append(os.Environ(), "GLD_TEST_SERVE_REGISTRY="+reg, "GLD_TEST_SERVE_DOCS="+docs)
 			stdout, err := cmd.StdoutPipe()

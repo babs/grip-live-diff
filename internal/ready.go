@@ -235,7 +235,7 @@ func removeReady(p string) error {
 }
 
 // handleReady sends (POST) or cancels (DELETE) the batch of a markdown file in manual mode.
-func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, dir http.Dir, regex *regexp.Regexp) {
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, dir http.Dir, fs *guardedFS, regex *regexp.Regexp) {
 	if !sameOrigin(r) {
 		http.Error(w, "cross-origin request refused", http.StatusForbidden)
 		return
@@ -245,7 +245,11 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, dir http.Di
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	if _, err := readToString(dir, target); err != nil {
+	if fs.logIfRestricted(target) || fs.logIfRestricted(sidecarOf(target)) || fs.logIfRestricted(readyOf(sidecarOf(target))) {
+		http.Error(w, "file not found", http.StatusNotFound)
+		return
+	}
+	if _, err := readToString(fs, target); err != nil {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
 	}

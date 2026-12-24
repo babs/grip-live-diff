@@ -497,7 +497,8 @@ func TestFailedSwitchToAutoKeepsTheBatch(t *testing.T) {
 		t.Fatalf("expected the batch sent, got %d", rec.Code)
 	}
 	revDir := filepath.Join(f.dir, "doc"+revisionsSuffix)
-	if err := os.Mkdir(revDir, 0o000); err != nil {
+	// 0055: owner gets EACCES on ReadDir without triggering the 0?00 restricted-dir guard.
+	if err := os.Mkdir(revDir, 0o055); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(revDir, 0o755) }) //nolint:gosec // restored so TempDir can clean it

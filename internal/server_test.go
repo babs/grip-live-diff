@@ -510,7 +510,7 @@ func TestFilenameTitleResponses(t *testing.T) {
 	t.Parallel()
 
 	tmpDir := t.TempDir()
-	files := []string{"my-guide_v2.md", "unsafe-<script>.md", ".md"}
+	files := []string{"my-guide_v2.md", "unsafe-<script>.md", "---.md"}
 	for _, filename := range files {
 		if err := os.WriteFile(filepath.Join(tmpDir, filename), []byte("# Hello\n"), 0o644); err != nil {
 			t.Fatalf("write %s: %v", filename, err)
@@ -527,7 +527,7 @@ func TestFilenameTitleResponses(t *testing.T) {
 	}{
 		{name: "humanized title", path: "/my-guide_v2.md", want: "<title>My Guide V2</title>"},
 		{name: "escaped title", path: "/unsafe-%3Cscript%3E.md", want: "<title>Unsafe &lt;script&gt;</title>"},
-		{name: "empty title fallback", path: "/.md", want: "<title>" + defaultHTMLTitle + "</title>"},
+		{name: "empty title fallback", path: "/---.md", want: "<title>" + defaultHTMLTitle + "</title>"},
 	}
 
 	for _, tt := range tests {
@@ -553,7 +553,7 @@ func TestPageTitleIsEscaped(t *testing.T) {
 	// No slash: the payload must survive as one path segment, which is the only shape a
 	// filename can take anyway.
 	name := `<script>alert(1)&"x".md`
-	if err := os.WriteFile(filepath.Join(dir, name), []byte("# hi\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("# hi\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	handler := NewServer("localhost", 6419, false, false, false, NewParser(), "").newHandler(http.Dir(dir))
@@ -575,7 +575,7 @@ func TestSnapshotsAreBounded(t *testing.T) {
 	total := maxTrackedPaths + 10
 	for i := range total {
 		name := fmt.Sprintf("doc%03d.md", i)
-		if err := os.WriteFile(filepath.Join(dir, name), []byte("# hi\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("# hi\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}

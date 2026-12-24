@@ -19,6 +19,7 @@ var rootCmd = &cobra.Command{
 		port, _ := cmd.Flags().GetInt("port")
 		boundingBox, _ := cmd.Flags().GetBool("bounding-box")
 		noReload, _ := cmd.Flags().GetBool("no-reload")
+		restrictedFiles, _ := cmd.Flags().GetBool("restricted-files")
 
 		var file string // a markdown file, or a directory to serve
 		if len(args) == 1 {
@@ -27,6 +28,7 @@ var rootCmd = &cobra.Command{
 
 		parser := internal.NewParser()
 		server := internal.NewServer(host, port, boundingBox, browser, !noReload, parser, internal.DefaultSettingsPath())
+		server.AllowRestrictedFiles(restrictedFiles)
 		server.UseRegistry(internal.DefaultRegistryDir())
 		err := server.Serve(file)
 		var stopped internal.Stopped
@@ -56,4 +58,5 @@ func init() {
 	rootCmd.Flags().IntP("port", "p", 6419, "Port to use")
 	rootCmd.Flags().Bool("bounding-box", true, "Add bounding box to HTML")
 	rootCmd.Flags().Bool("no-reload", false, "Disable automatic browser reload on file changes")
+	rootCmd.Flags().Bool("restricted-files", false, "Allow serving restricted files (0?00 permissions, dotfiles, CVS)")
 }

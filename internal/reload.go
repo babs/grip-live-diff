@@ -81,7 +81,7 @@ type reloader struct {
 	cond     *sync.Cond
 	upgrader websocket.Upgrader
 	timer    *time.Timer
-	dir      http.Dir // set by watch; empty skips the page and hash checks on connect
+	fs       *guardedFS // set by newHandler or watch; nil skips the page and hash checks on connect
 	// pending holds the URL paths changed in the burst being debounced. seq and last are
 	// what a settled burst leaves for the waiters; last is replaced, never mutated.
 	pending map[string]struct{}
@@ -202,6 +202,12 @@ func (r *reloader) settle() {
 	r.cond.Broadcast()
 }
 
+func (r *reloader) setFS(fs *guardedFS) {
+	r.cond.L.Lock()
+	r.fs = fs
+	r.cond.L.Unlock()
+}
+
 // serveWS holds the connection and relays every settled burst that concerns the page until
 // it goes away.
 func (r *reloader) serveWS(w http.ResponseWriter, req *http.Request) {
@@ -213,14 +219,29 @@ func (r *reloader) serveWS(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.cond.L.Lock()
-	dir := r.dir
+	fs := r.fs
 	r.cond.L.Unlock()
 	// Security: a page names what gets watched.
-	if dir != "" {
-		if isFile, err := isRegularFile(dir, page); !isMarkdownTarget(page, markdownPath) || err != nil || !isFile {
+	if fs != nil {
+		if !isMarkdownTarget(page, markdownPath) {
 			http.Error(w, "not a markdown file", http.StatusNotFound)
 			return
 		}
+		if fs.logIfRestricted(page) {
+			http.Error(w, "not a markdown file", http.StatusNotFound)
+			return
+		}
+		if isFile, err := isRegularFile(fs, page); err != nil || !isFile {
+			http.Error(w, "not a markdown file", http.StatusNotFound)
+			return
+		}
+		filtered := make([]string, 0, len(resources))
+		for _, res := range resources {
+			if _, restricted := fs.check(res); !restricted {
+				filtered = append(filtered, res)
+			}
+		}
+		resources = filtered
 	}
 	conn, err := r.upgrader.Upgrade(w, req, nil)
 	if err != nil {
@@ -253,9 +274,9 @@ func (r *reloader) serveWS(w http.ResponseWriter, req *http.Request) {
 	// The page opens this socket only once loaded: a write that landed since it was rendered
 	// has no burst left to catch. Subscribed first, so a later write is not missed either; a
 	// burst still debouncing delivers its own reload, or a file written nonstop reloads in a loop.
-	if hash := query.Get("hash"); dir != "" && hash != "" && !coming {
+	if hash := query.Get("hash"); fs != nil && hash != "" && !coming {
 		r.cond.L.Unlock()
-		if content, err := readToString(dir, page); err == nil && fileHash(content) != hash {
+		if content, err := readToString(fs, page); err == nil && fileHash(content) != hash {
 			if err := conn.WriteMessage(websocket.TextMessage, []byte(msgReload)); err != nil {
 				return
 			}
@@ -385,7 +406,9 @@ func (r *reloader) watch(dir string) error {
 		return err
 	}
 	r.cond.L.Lock()
-	r.dir = http.Dir(dir)
+	if r.fs == nil {
+		r.fs = newGuardedFS(http.Dir(dir), false)
+	}
 	r.cond.L.Unlock()
 	r.subMu.Lock()
 	r.watcher, r.root = w, dir

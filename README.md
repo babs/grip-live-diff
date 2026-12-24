@@ -49,7 +49,8 @@ grip-live-diff             # the same for the current directory
 ```
 
 The browser opens on http://localhost:6419. The server serves the file's directory, or the parent of
-the directory given, so its `../` links work; any `.md` under it is served as well, at its own path.
+the directory given, so its `../` links work; any non-restricted `.md` under it is served as well,
+at its own path.
 It watches only what the open pages show: their directory and the directories of the images they
 embed, so a large tree (`node_modules`, build output) costs nothing until a page opens in it.
 
@@ -60,7 +61,16 @@ embed, so a large tree (`node_modules`, build output) costs nothing until a page
 | `--no-reload`         | `false`     | Do not push a reload to the browser when the file changes          |
 | `-H`, `--host`        | `localhost` | Host used in the printed and opened URL (the server binds all interfaces) |
 | `--bounding-box`      | `true`      | Draw the GitHub-style box around the document                      |
+| `--restricted-files`  | `false`     | Allow serving restricted files (`0?00` permissions, dotfiles, `CVS`) |
 | `--version`           |             | Print version and commit                                           |
+
+By default, paths under the served tree with owner-only Unix permissions (`0?00` such as `0400`,
+`0600`, `0700`), any dotfile or dot-directory other than `.scratchpad`, `.claude`, and `.github`
+themselves (dotfiles inside them stay blocked), and `CVS` are hidden from listings, answered
+identically to a missing path (`404` on HTTP and WebSocket endpoints, or `301` on `.../index.html`
+canonical redirects), and refused with an error on CLI startup. Pass `--restricted-files` to lift
+both locks. Directory listings show only directories (excluding `*.annotations.d`), `.md` files,
+and media (images, videos, audio); direct links to other non-restricted files still work.
 
 The start line names the port and the PID of the instance:
 `🚀 Starting server: http://localhost:6419/README.md (pid 4242)`. The page title comes from the file
